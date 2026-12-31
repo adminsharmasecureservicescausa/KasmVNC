@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 struct kasmpasswd_entry_t {
-	char user[32];
+	char user[128];
 	char password[128];
 	unsigned char read : 1;
 	unsigned char write : 1;
@@ -21,8 +21,11 @@ struct kasmpasswd_t {
 	unsigned num;
 };
 
+void kasmpasswd_hash(const char *pass, char *hash);
+int kasmpasswd_verify(const char *pass, const char *hash);
+
 struct kasmpasswd_t *readkasmpasswd(const char path[]);
-void writekasmpasswd(const char path[], const struct kasmpasswd_t *set);
+int write_kasm_passwd(const char path[], const struct kasmpasswd_t *set);
 
 #ifdef __cplusplus
 } // extern C

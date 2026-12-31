@@ -48,11 +48,10 @@
 // otherwise blacklisted connections might be "forgotten".
 
 
-#include <assert.h>
-#include <stdlib.h>
+#include <cassert>
+#include <cstdlib>
 
 #include <network/GetAPI.h>
-#include <network/Udp.h>
 
 #include <rfb/cpuid.h>
 #include <rfb/ComparingUpdateTracker.h>
@@ -61,17 +60,26 @@
 #include <rfb/Security.h>
 #include <rfb/ServerCore.h>
 #include <rfb/VNCServerST.h>
+#include <rfb/webrtc/TurnCredentials.h>
 #include <rfb/VNCSConnectionST.h>
+#include <rfb/Watermark.h>
 #include <rfb/util.h>
 #include <rfb/ledStates.h>
+#include <rfb/SMsgWriter.h>
 
 #include <rdr/types.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <filesystem>
+#include <string_view>
 #include <sys/inotify.h>
 #include <unistd.h>
 #include <wordexp.h>
+
+#include <fmt/core.h>
+#include "encoders/KasmVideoConstants.h"
+#include "encoders/EncoderProbe.h"
 
 using namespace rfb;
 
@@ -80,6 +88,8 @@ LogWriter VNCServerST::connectionsLog("Connections");
 EncCache VNCServerST::encCache;
 
 void SelfBench();
+
+void benchmark(std::string_view, std::string_view);
 
 //
 // -=- VNCServerST Implementation
@@ -125,24 +135,45 @@ static void parseRegionPart(const bool percents, rdr::U16 &pcdest, int &dest,
   *inptr = ptr;
 }
 
-VNCServerST::VNCServerST(const char* name_, SDesktop* desktop_)
+VNCServerST::VNCServerST(const char* name_, SDesktop* desktop_, const video_encoders::EncoderProbe &encoder_probe_)
   : blHosts(&blacklist), desktop(desktop_), desktopStarted(false),
-    blockCounter(0), pb(0), blackedpb(0), ledState(ledUnknown),
-    name(strDup(name_)), pointerClient(0), clipboardClient(0),
-    comparer(0), cursor(new Cursor(0, 0, Point(), NULL)),
+    blockCounter(0), pb(nullptr), blackedpb(nullptr), ledState(ledUnknown),
+    name(strDup(name_)), pointerClient(nullptr), clipboardClient(nullptr),
+    comparer(nullptr), cursor(new Cursor(0, 0, Point(), nullptr)),
     renderedCursorInvalid(false),
-    queryConnectionHandler(0), keyRemapper(&KeyRemapper::defInstance),
+    queryConnectionHandler(nullptr), keyRemapper(&KeyRemapper::defInstance),
     lastConnectionTime(0), disableclients(false),
-    frameTimer(this), apimessager(NULL), trackingFrameStats(0),
-    clipboardId(0)
+    frameTimer(this), screenshotTimer(this), statsTimer(this), apimessager(nullptr), trackingFrameStats(0),
+    clipboardId(0), sendWatermark(false), encoder_probe(encoder_probe_)
 {
-  lastUserInputTime = lastDisconnectTime = time(0);
-  slog.debug("creating single-threaded server %s", name.buf);
-  slog.info("CPU capability: SSE2 %s, AVX512f %s",
-            supportsSSE2() ? "yes" : "no",
-            supportsAVX512f() ? "yes" : "no");
+    auto to_string = [](const bool value) {
+        return value ? "yes" : "no";
+    };
+
+    lastUserInputTime = lastDisconnectTime = time(nullptr);
+    slog.debug("creating single-threaded server %s", name.buf);
+    slog.info("CPU capability: SSE2 %s, SSE4.1 %s, SSE4.2 %s, AVX512f %s",
+              to_string(cpu_info::has_sse2),
+              to_string(cpu_info::has_sse4_1),
+              to_string(cpu_info::has_sse4_2),
+              to_string(cpu_info::has_avx512f));
+
+    std::string available_accelerators{};
+    for (const auto &[encoder, _]: encoder_probe.get_available_encoders()) {
+        if (KasmVideoEncoders::is_accelerated(encoder)) {
+            if (!available_accelerators.empty())
+                available_accelerators.append(", ");
+
+            available_accelerators.append(KasmVideoEncoders::to_string(encoder));
+        }
+    }
+
+    slog.info("Hardware video encoding acceleration capability: %s",
+        available_accelerators.empty() ? "none" : available_accelerators.c_str());
 
   DLPRegion.enabled = DLPRegion.percents = false;
+
+  turn::CredentialSource::instance().start();
 
   if (Server::DLP_Region[0]) {
     unsigned len = strlen(Server::DLP_Region);
@@ -197,7 +228,7 @@ VNCServerST::VNCServerST(const char* name_, SDesktop* desktop_)
       }
     }
 
-    DLPRegion.enabled = 1;
+    DLPRegion.enabled = true;
   }
 
   kasmpasswdpath[0] = '\0';
@@ -209,21 +240,35 @@ VNCServerST::VNCServerST(const char* name_, SDesktop* desktop_)
 
   if (kasmpasswdpath[0] && access(kasmpasswdpath, R_OK) == 0) {
     // Set up a watch on the password file
-    inotifyfd = inotify_init();
-    if (inotifyfd < 0)
+    inotify_fd = inotify_init();
+    if (inotify_fd < 0)
       slog.error("Failed to init inotify");
 
-    int flags = fcntl(inotifyfd, F_GETFL, 0);
-    fcntl(inotifyfd, F_SETFL, flags | O_NONBLOCK);
+    int flags = fcntl(inotify_fd, F_GETFL, 0);
+    fcntl(inotify_fd, F_SETFL, flags | O_NONBLOCK);
 
-    if (inotify_add_watch(inotifyfd, kasmpasswdpath, IN_CLOSE_WRITE | IN_DELETE_SELF) < 0)
+    if (inotify_add_watch(inotify_fd, kasmpasswdpath, IN_CLOSE_WRITE | IN_DELETE_SELF) < 0)
       slog.error("Failed to set watch");
   }
 
   trackingClient[0] = 0;
 
-  if (Server::selfBench)
-    SelfBench();
+    if (watermarkData)
+        sendWatermark = true;
+
+    if (Server::selfBench)
+        SelfBench();
+
+    if (Server::benchmark[0]) {
+        const auto *file_name = Server::benchmark.getValueStr();
+        if (!std::filesystem::exists(file_name))
+            throw std::invalid_argument("Benchmarking video file does not exist");
+        benchmark(file_name, Server::benchmarkResults.getValueStr());
+    }
+
+    statsTimer.start(STATS_INTERVAL_MS);
+
+    screenshotTimer.start(FIRST_SCREENSHOT_INTERVAL_MS);
 }
 
 VNCServerST::~VNCServerST()
@@ -276,8 +321,11 @@ void VNCServerST::addSocket(network::Socket* sock, bool outgoing)
     lastConnectionTime = time(0);
   }
 
-  VNCSConnectionST* client = new VNCSConnectionST(this, sock, outgoing);
+  VNCSConnectionST *client = new VNCSConnectionST(this, sock, encoder_probe, outgoing);
   client->init();
+
+  if (watermarkData)
+    sendWatermark = true;
 }
 
 void VNCServerST::removeSocket(network::Socket* sock) {
@@ -476,6 +524,8 @@ void VNCServerST::setPixelBuffer(PixelBuffer* pb_, const ScreenSet& layout)
     // Since the new pixel buffer means an ExtendedDesktopSize needs to
     // be sent anyway, we don't need to call screenLayoutChange.
   }
+
+  screenshotTimer.start(RESIZE_SETTLE_INTERVAL_MS);
 }
 
 void VNCServerST::setPixelBuffer(PixelBuffer* pb_)
@@ -536,6 +586,16 @@ void VNCServerST::announceClipboard(bool available)
   }
 }
 
+void VNCServerST::announceTextInputFocus(bool focused, bool tapped, uint32_t touchId, const Rect &caret, const Rect &field) {
+    for (auto *client: clients)
+        client->announceTextInputFocusOrClose(focused, tapped, touchId, caret, field);
+}
+
+void VNCServerST::announceTextInputFields(const std::vector<Rect> &fields) {
+    for (auto *client: clients)
+        client->announceTextInputFieldsOrClose(fields);
+}
+
 void VNCServerST::sendBinaryClipboardData(const char* mime, const unsigned char *data,
                                           const unsigned len)
 {
@@ -551,6 +611,9 @@ void VNCServerST::sendBinaryClipboardData(const char* mime, const unsigned char 
 void VNCServerST::getBinaryClipboardData(const char* mime, const unsigned char **data,
                                          unsigned *len)
 {
+    *data = nullptr;
+    *len = 0;
+
   if (!clipboardClient)
     return;
   clipboardClient->getBinaryClipboardData(mime, data, len);
@@ -719,6 +782,27 @@ bool VNCServerST::handleTimeout(Timer* t)
     return true;
   }
 
+    if (t == &screenshotTimer) {
+        if (apimessager) {
+            apimessager->mainUpdateScreen(getPixelBuffer());
+        }
+
+        if (screenshotTimer.getTimeoutMs() < SCREENSHOT_INTERVAL_MS) {
+            screenshotTimer.start(SCREENSHOT_INTERVAL_MS);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    if (t == &statsTimer) {
+        if (apimessager)
+            apimessager->netUpdateSystemStats();
+
+        return true;
+    }
+
   return false;
 }
 
@@ -747,6 +831,25 @@ void VNCServerST::stopDesktop()
     desktop->stop();
     stopFrameClock();
   }
+}
+
+std::vector<SessionInfo> VNCServerST::getSessionUsers() {
+  std::vector<SessionInfo> users;
+
+  for ( auto client :  clients) {
+    if (!client->authenticated()) {
+      continue;
+    }
+    users.push_back(SessionInfo(client->getUsername(),client->getConnectionTime()));
+  }
+  return users;
+}
+
+void VNCServerST::updateSessionUsersList()
+{
+  auto sessionUsers = getSessionUsers();
+  std::string sessionUsersJson = formatUsersToJson(sessionUsers);
+  apimessager->mainUpdateSessionsInfo(sessionUsersJson);
 }
 
 int VNCServerST::authClientCount() {
@@ -798,43 +901,8 @@ int VNCServerST::msToNextUpdate()
     return frameTimer.getRemainingMs();
 }
 
-static void upgradeClientToUdp(const network::GetAPIMessager::action_data &act,
-                               std::list<VNCSConnectionST*> &clients)
-{
-  std::list<VNCSConnectionST*>::iterator ci, ci_next;
-
-  for (ci = clients.begin(); ci != clients.end(); ci = ci_next) {
-    ci_next = ci; ci_next++;
-
-    if (!(*ci)->upgradingToUdp)
-      continue;
-
-    char buf[32];
-    inet_ntop(AF_INET, &act.udp.ip, buf, 32);
-
-    const char * const who = (*ci)->getPeerEndpoint();
-    const char *start = strchr(who, '@');
-    if (!start)
-      continue;
-    start++;
-
-    // Slightly inaccurate, if several clients on the same IP try to upgrade at the same time
-    if (strncmp(start, buf, strlen(buf)))
-      continue;
-
-    (*ci)->upgradingToUdp = false;
-    (*ci)->cp.useCopyRect = false;
-    ((network::UdpStream *)(*ci)->getOutStream(true))->setClient((WuClient *) act.udp.client);
-    (*ci)->cp.supportsUdp = true;
-
-    slog.info("%s upgraded to UDP", who);
-    return;
-  }
-}
-
-static void checkAPIMessages(network::GetAPIMessager *apimessager,
-                             rdr::U8 &trackingFrameStats, char trackingClient[],
-                             std::list<VNCSConnectionST*> &clients)
+void VNCServerST::checkAPIMessages(network::GetAPIMessager *apimessager,
+                             rdr::U8 &trackingFrameStats, char trackingClient[])
 {
   if (pthread_mutex_lock(&apimessager->userMutex))
     return;
@@ -862,9 +930,15 @@ static void checkAPIMessages(network::GetAPIMessager *apimessager,
       case network::GetAPIMessager::WANT_FRAME_STATS_SPECIFIC:
         trackingFrameStats = act.action;
         memcpy(trackingClient, act.data.password, 128);
-      break;
-      case network::GetAPIMessager::UDP_UPGRADE:
-        upgradeClientToUdp(act, clients);
+        break;
+      case network::GetAPIMessager::CLEAR_CLIPBOARD:
+        clearBinaryClipboardData();
+        clipboardClient = NULL;
+        desktop->handleClipboardAnnounceBinary(0, NULL);
+
+        sendBinaryClipboardData("text/plain", NULL, 0);
+
+        desktop->clearLocalClipboards();
       break;
     }
   }
@@ -903,6 +977,27 @@ void VNCServerST::translateDLPRegion(rdr::U16 &x1, rdr::U16 &y1, rdr::U16 &x2, r
     x2 = pb->getRect().width() - 1;
 
   //slog.info("DLP_Region vals %u,%u %u,%u", x1, y1, x2, y2);
+}
+
+void VNCServerST::getDLPRegionSkipFlags(const Point& pos,
+                                        bool& skipclick, bool& skiprelease) const
+{
+  skipclick = false;
+  skiprelease = false;
+
+  if (!DLPRegion.enabled)
+    return;
+
+  rdr::U16 x1, y1, x2, y2;
+  translateDLPRegion(x1, y1, x2, y2);
+
+  if (pos.x < x1 || pos.x >= x2 ||
+      pos.y < y1 || pos.y >= y2) {
+    if (!Server::DLP_RegionAllowClick)
+      skipclick = true;
+    if (!Server::DLP_RegionAllowRelease)
+      skiprelease = true;
+  }
 }
 
 void VNCServerST::blackOut()
@@ -950,23 +1045,29 @@ void VNCServerST::blackOut()
 void VNCServerST::writeUpdate()
 {
   UpdateInfo ui;
-  Region toCheck;
-
-  std::list<VNCSConnectionST*>::iterator ci, ci_next;
 
   assert(blockCounter == 0);
   assert(desktopStarted);
 
-  struct timeval start;
-  gettimeofday(&start, NULL);
+  TRACE_STOPWATCH(start);
 
   if (DLPRegion.enabled) {
     comparer->enable_copyrect(false);
     blackOut();
   }
 
+  if (watermarkData && Server::DLP_WatermarkText[0] && watermarkTextNeedsUpdate(true)) {
+    // The text may have changed
+    sendWatermark = true;
+  }
+
+  bool video_streaming_enabled = true;
+  for (auto client : clients) {
+      video_streaming_enabled &= client->cp.encoder_config.encoder != KasmVideoEncoders::Encoder::unavailable;
+  }
+
   comparer->getUpdateInfo(&ui, pb->getRect());
-  toCheck = ui.changed.union_(ui.copied);
+  Region toCheck = ui.changed.union_(ui.copied);
 
   Region cursorReg;
   if (needRenderedCursor()) {
@@ -986,33 +1087,33 @@ void VNCServerST::writeUpdate()
   else
     comparer->disable();
 
-  struct timeval beforeAnalysis;
-  gettimeofday(&beforeAnalysis, NULL);
-
+  TRACE_STOPWATCH(beforeAnalysis);
+  DEBUG_STOPWATCH(comparer_timer);
   // Skip scroll detection if the client is slow, and didn't get the previous one yet
-  if (comparer->compare(clients.size() == 1 && (*clients.begin())->has_copypassed(),
+  if (!video_streaming_enabled && comparer->compare(clients.size() == 1 && (*clients.begin())->has_copypassed(),
                         cursorReg))
     comparer->getUpdateInfo(&ui, pb->getRect());
 
   comparer->clear();
-
-  const unsigned analysisMs = msSince(&beforeAnalysis);
+  DEBUG_STOPWATCH_PRINT_US(slog, comparer_timer);
+  TRACE_STOPWATCH_END_MS(beforeAnalysis, analysisMs);
 
   encCache.clear();
   encCache.enabled = clients.size() > 1;
 
   // Check if the password file was updated
+  DEBUG_STOPWATCH(perm_check);
   bool permcheck = false;
-  if (inotifyfd >= 0) {
+  if (inotify_fd >= 0) {
     char buf[256];
-    int ret = read(inotifyfd, buf, 256);
+    int ret = read(inotify_fd, buf, 256);
     int pos = 0;
     while (ret > 0) {
       const struct inotify_event * const ev = (struct inotify_event *) &buf[pos];
 
       if (ev->mask & IN_IGNORED) {
         // file was deleted, set new watch
-        if (inotify_add_watch(inotifyfd, kasmpasswdpath, IN_CLOSE_WRITE | IN_DELETE_SELF) < 0)
+        if (inotify_add_watch(inotify_fd, kasmpasswdpath, IN_CLOSE_WRITE | IN_DELETE_SELF) < 0)
           slog.error("Failed to set watch");
       }
 
@@ -1023,51 +1124,52 @@ void VNCServerST::writeUpdate()
     }
   }
 
-  unsigned shottime = 0;
+  DEBUG_STOPWATCH_PRINT_US(slog, perm_check);
   if (apimessager) {
-    struct timeval shotstart;
-    gettimeofday(&shotstart, NULL);
-    apimessager->mainUpdateScreen(pb);
-    shottime = msSince(&shotstart);
-
     trackingFrameStats = 0;
-    checkAPIMessages(apimessager, trackingFrameStats, trackingClient, clients);
+    checkAPIMessages(apimessager, trackingFrameStats, trackingClient);
   }
   const rdr::U8 origtrackingFrameStats = trackingFrameStats;
 
-  EncodeManager::codecstats_t jpegstats, webpstats;
+  EncodeManager::codecstats_t jpegstats{}, webpstats{};
   unsigned enctime = 0, scaletime = 0;
-  memset(&jpegstats, 0, sizeof(EncodeManager::codecstats_t));
-  memset(&webpstats, 0, sizeof(EncodeManager::codecstats_t));
 
-  for (ci = clients.begin(); ci != clients.end(); ci = ci_next) {
-    ci_next = ci; ci_next++;
+  if (watermarkData)
+      updateWatermark();
 
+  // Each connection keeps the request until it has written a watermark rect
+  if (sendWatermark) {
+    for (auto client : clients)
+      client->requestWatermark();
+    sendWatermark = false;
+  }
+
+  for (auto client : clients) {
     if (permcheck)
-      (*ci)->recheckPerms();
+      client->recheckPerms();
 
     if (trackingFrameStats == network::GetAPIMessager::WANT_FRAME_STATS_ALL ||
         (trackingFrameStats == network::GetAPIMessager::WANT_FRAME_STATS_OWNER &&
-         (*ci)->is_owner()) ||
+         client->is_owner()) ||
         (trackingFrameStats == network::GetAPIMessager::WANT_FRAME_STATS_SPECIFIC &&
-         strstr((*ci)->getPeerEndpoint(), trackingClient))) {
+         strstr(client->getPeerEndpoint(), trackingClient))) {
 
-      (*ci)->setFrameTracking();
+      client->setFrameTracking();
 
       // Only one owner
       if (trackingFrameStats == network::GetAPIMessager::WANT_FRAME_STATS_OWNER)
         trackingFrameStats = network::GetAPIMessager::WANT_FRAME_STATS_SERVERONLY;
     }
 
-    (*ci)->add_copied(ui.copied, ui.copy_delta);
-    (*ci)->add_copypassed(ui.copypassed);
-    (*ci)->add_changed(ui.changed);
-    (*ci)->writeFramebufferUpdateOrClose();
+    client->add_copied(ui.copied, ui.copy_delta);
+    client->add_copypassed(ui.copypassed);
+    client->add_changed(ui.changed);
+    client->writeFramebufferUpdateOrClose();
 
     if (apimessager) {
-      (*ci)->sendStats(false);
-      const EncodeManager::codecstats_t subjpeg = (*ci)->getJpegStats();
-      const EncodeManager::codecstats_t subwebp = (*ci)->getWebpStats();
+      client->sendStats(false);
+      const EncodeManager::codecstats_t subjpeg = client->getJpegStats();
+      const EncodeManager::codecstats_t subwebp = client->getWebpStats();
 
       jpegstats.ms += subjpeg.ms;
       jpegstats.area += subjpeg.area;
@@ -1077,8 +1179,8 @@ void VNCServerST::writeUpdate()
       webpstats.area += subwebp.area;
       webpstats.rects += subwebp.rects;
 
-      enctime += (*ci)->getEncodingTime();
-      scaletime += (*ci)->getScalingTime();
+      enctime += client->getEncodingTime();
+      scaletime += client->getScalingTime();
     }
   }
 
@@ -1092,7 +1194,7 @@ void VNCServerST::writeUpdate()
                                                 analysisMs,
                                                 jpegstats.area, webpstats.area,
                                                 jpegstats.rects, webpstats.rects,
-                                                enctime, scaletime, shottime,
+                                                enctime, scaletime,
                                                 pb->getRect().width(),
                                                 pb->getRect().height());
     } else {
@@ -1110,9 +1212,6 @@ void VNCServerST::writeUpdate()
     }
   }
 }
-
-// checkUpdate() is called by clients to see if it is safe to read from
-// the framebuffer at this time.
 
 Region VNCServerST::getPendingRegion()
 {
@@ -1185,6 +1284,15 @@ void VNCServerST::notifyScreenLayoutChange(VNCSConnectionST* requester)
   }
 }
 
+bool VNCServerST::checkClientOwnerships() {
+  std::list<VNCSConnectionST*>::iterator i;
+  for (i = clients.begin(); i != clients.end(); i++) {
+    if ((*i)->is_owner())
+      return true;
+  }
+  return false;
+}
+
 bool VNCServerST::getComparerState()
 {
   if (rfb::Server::compareFB == 0)
@@ -1220,4 +1328,63 @@ void VNCServerST::handleClipboardAnnounceBinary(VNCSConnectionST* client,
 {
   clipboardClient = client;
   desktop->handleClipboardAnnounceBinary(num, mimes);
+}
+
+void VNCServerST::refreshClients()
+{
+  add_changed(pb->getRect());
+
+  std::list<VNCSConnectionST*>::iterator i;
+  for (i = clients.begin(); i != clients.end(); i++) {
+    (*i)->add_changed_all();
+  }
+}
+
+void VNCServerST::sendUnixRelayData(const char name[],
+                                    const unsigned char *buf, const unsigned len)
+{
+  // For each client subscribed to this channel, send the data to them
+  std::list<VNCSConnectionST*>::iterator i;
+  for (i = clients.begin(); i != clients.end(); i++) {
+    if ((*i)->isSubscribedToUnixRelay(name)) {
+      (*i)->sendUnixRelayData(name, buf, len);
+    }
+  }
+}
+
+void VNCServerST::notifyUserAction(const VNCSConnectionST* newConnection, std::string& username, const UserActionType actionType)
+{
+  if (username.empty()) {
+    username = "username_unavailable";
+  }
+
+  std::string actionTypeStr = actionType == Join ? "joined" : "left";
+  int notificationsSent = 0;
+
+  std::string msgNotification = "Sent user " +  actionTypeStr +  "   notification to client";
+  std::string errNotification = "Failed to send user " +  actionTypeStr +  "  notification to client: ";
+  std::string logNotification = "User " + username + " " + actionTypeStr + "  - sent notifications to ";
+
+  for (auto client : clients ) {
+    // Don't notify the connection that just joined, and only notify authenticated connections
+    if (client != newConnection && client->authenticated() &&
+        client->state() == SConnection::RFBSTATE_NORMAL) {
+      try {
+        if (actionType == Join) {
+          client->writer()->writeUserJoinedSession(username);
+        }
+        else {
+          client->writer()->writeUserLeftSession(username);
+        }
+        notificationsSent++;
+
+        slog.debug("%s", msgNotification.c_str());
+      } catch (rdr::Exception& e) {
+         errNotification.append( e.str());
+        slog.error("%s", errNotification.c_str());
+      }
+        }
+  }
+  logNotification.append( std::to_string(notificationsSent) + " clients");
+  slog.info("%s", logNotification.c_str());
 }

@@ -64,10 +64,6 @@ static void enableEcho(unsigned char enable) {
   tcsetattr(fileno(stdin), TCSAFLUSH, &attrs);
 }
 
-static const char *encryptpw(const char *in) {
-  return crypt(in, "$5$kasm$");
-}
-
 static char* getpassword(const char* prompt, char *buf) {
   if (prompt && isatty(fileno(stdin))) fputs(prompt, stdout);
   enableEcho(0);
@@ -83,6 +79,7 @@ static char* getpassword(const char* prompt, char *buf) {
 
 static char pw1[4096];
 static char pw2[4096];
+static char hash[PASSWORD_LEN];
 
 static const char *readpassword() {
   while (1) {
@@ -112,7 +109,9 @@ static const char *readpassword() {
       continue;
     }
 
-    return encryptpw(pw1);
+    kasmpasswd_hash(pw1, hash);
+
+    return hash;
   }
 }
 
@@ -184,7 +183,9 @@ int main(int argc, char** argv)
         set->entries[i].write = writer;
         set->entries[i].owner = owner;
 
-        writekasmpasswd(fname, set);
+        if (write_kasm_passwd(fname, set) == -1)
+            goto fail;
+
         return 0;
       }
     }
@@ -196,7 +197,9 @@ int main(int argc, char** argv)
       if (!strcmp(set->entries[i].user, user)) {
         set->entries[i].user[0] = '\0';
 
-        writekasmpasswd(fname, set);
+        if (write_kasm_passwd(fname, set) == -1)
+            goto fail;
+
         return 0;
       }
     }
@@ -221,8 +224,14 @@ int main(int argc, char** argv)
     set->entries[i].write = writer;
     set->entries[i].owner = owner;
 
-    writekasmpasswd(fname, set);
+    if (write_kasm_passwd(fname, set) == -1)
+        goto fail;
   }
 
   return 0;
+
+fail:
+    fprintf(stderr, "Failed to write passwd file\n");
+
+    return 1;
 }

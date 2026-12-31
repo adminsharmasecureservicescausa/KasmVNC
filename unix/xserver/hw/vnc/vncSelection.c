@@ -211,19 +211,25 @@ void vncHandleClipboardAnnounceBinary(const unsigned num, const char mimes[][32]
     if (rc != Success)
       LOG_ERROR("Could not set CLIPBOARD selection");
 
-    unsigned i, valid = 0;
-    for (i = 0; i < num; i++) {
-      unsigned j;
-      for (j = 0; j < dlp_num_mimetypes(); j++) {
-        if (!strcmp(dlp_get_mimetype(j), mimes[i])) {
-          mimeIndexesFromClient[valid] = j;
-          valid++;
-          break;
-        }
-      }
+    unsigned valid = 0;
+    textFromClient = FALSE;
 
-      if (!strcmp(mimes[i], "text/plain"))
-        textFromClient = TRUE;
+    for (unsigned i = 0; i < num; ++i) {
+        for (unsigned j = 0; j < dlp_num_mimetypes(); ++j) {
+            if (!strcmp(dlp_get_mimetype(j), mimes[i])) {
+                unsigned k;
+                for (k = 0; k < valid; ++k) {
+                    if (mimeIndexesFromClient[k] == j)
+                        break;
+                }
+
+                if (k == valid)
+                    mimeIndexesFromClient[valid++] = j;
+            }
+        }
+
+        if (!strcmp(mimes[i], "text/plain"))
+            textFromClient = TRUE;
     }
     numMimesFromClient = valid;
     LOG_DEBUG("Client sent %u mimes, %u were valid", num, valid);
@@ -417,6 +423,9 @@ static int vncConvertSelection(ClientPtr client, Atom selection,
     const unsigned char *data;
     unsigned len;
     vncGetBinaryClipboardData(dlp_get_mimetype(binatomidx), &data, &len);
+    if (data == NULL)
+        return BadMatch;
+
     rc = dixChangeWindowProperty(serverClient, pWin, realProperty,
                                  xaBinclips[binatomidx], 8, PropModeReplace,
                                  len, (unsigned char *) data, TRUE);
@@ -427,15 +436,18 @@ static int vncConvertSelection(ClientPtr client, Atom selection,
     unsigned len;
     vncGetBinaryClipboardData("text/plain", &data, &len);
 
+    if (data == NULL)
+        return BadMatch;
+
     if ((target == xaSTRING) || (target == xaTEXT)) {
       char* latin1;
-      latin1 = vncUTF8ToLatin1(data, (size_t)-1);
+      latin1 = vncUTF8ToLatin1(data, len);
       if (latin1 == NULL)
         return BadAlloc;
 
       rc = dixChangeWindowProperty(serverClient, pWin, realProperty,
                                    XA_STRING, 8, PropModeReplace,
-                                   len, latin1, TRUE);
+                                   strlen(latin1), latin1, TRUE);
 
       vncStrFree(latin1);
 
@@ -762,4 +774,43 @@ static void vncClientStateCallback(CallbackListPtr * l,
       nextPtr = &cur->next;
     }
   }
+}
+
+static void vncClearLocalClipboard(Atom selection)
+{
+  SelectionInfoRec info;
+  Selection *pSel;
+  int rc;
+
+  rc = dixLookupSelection(&pSel, selection, serverClient, DixSetAttrAccess);
+  if (rc != Success)
+    return;
+
+  if (pSel->client && (pSel->client != serverClient)) {
+    xEvent event = {
+      .u.selectionClear.time = currentTime.milliseconds,
+      .u.selectionClear.window = pSel->window,
+      .u.selectionClear.atom = pSel->selection
+    };
+    event.u.u.type = SelectionClear;
+    WriteEventsToClient(pSel->client, 1, &event);
+  }
+
+  pSel->lastTimeChanged = currentTime;
+  pSel->window = None;
+  pSel->pWin = NULL;
+  pSel->client = NullClient;
+
+  LOG_DEBUG("Cleared %s selection", NameForAtom(selection));
+
+  info.selection = pSel;
+  info.client = serverClient;
+  info.kind = SelectionSetOwner;
+  CallCallbacks(&SelectionCallback, &info);
+}
+
+void vncClearLocalClipboards()
+{
+  vncClearLocalClipboard(xaPRIMARY);
+  vncClearLocalClipboard(xaCLIPBOARD);
 }

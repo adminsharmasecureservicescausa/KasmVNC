@@ -21,8 +21,9 @@
 #include <config.h>
 #endif
 
-#include <stdarg.h>
-#include <stdio.h>
+#include <cstdarg>
+#include <cstdio>
+#include <ctime>
 #include <sys/time.h>
 
 #include <rfb/util.h>
@@ -550,26 +551,59 @@ namespace rfb {
     return buffer;
   }
 
-  unsigned msBetween(const struct timeval *first,
-                     const struct timeval *second)
+  template <TimeType T>
+  unsigned msBetween(const T *first, const T *second)
   {
-    unsigned diff;
+      unsigned diff = (second->tv_sec - first->tv_sec) * 1000;
 
-    diff = (second->tv_sec - first->tv_sec) * 1000;
+      if constexpr (std::is_same_v<T, timeval>) {
+          diff += (second->tv_usec - first->tv_usec) / 1000;
+      } else {
+          diff += (second->tv_nsec - first->tv_nsec) / 1000000;
+      }
 
-    diff += second->tv_usec / 1000;
-    diff -= first->tv_usec / 1000;
-
-    return diff;
+      return diff;
   }
 
-  unsigned msSince(const struct timeval *then)
-  {
-    struct timeval now;
+  template <TimeType T>
+  uint64_t usBetween(const T *first, const T *second) {
+      int64_t diff = (second->tv_sec - first->tv_sec) * 1000000;
 
-    gettimeofday(&now, NULL);
+      if constexpr (std::is_same_v<T, timeval>) {
+          diff += second->tv_usec - first->tv_usec;
+      } else {
+          diff += (second->tv_nsec - first->tv_nsec) / 1000;
+      }
+
+      return diff;
+  }
+
+  template <TimeType T>
+  unsigned msSince(const T *then)
+  {
+      T now;
+      if constexpr (std::is_same_v<T, timeval>)
+          gettimeofday(&now, NULL);
+      else
+          clock_gettime(CLOCK_MONOTONIC, &now);
 
     return msBetween(then, &now);
+  }
+
+  template <TimeType T>
+  uint64_t usSince(const T *then) {
+      T now;
+      if constexpr (std::is_same_v<T, timeval>)
+          gettimeofday(&now, nullptr);
+      else
+          clock_gettime(CLOCK_MONOTONIC, &now);
+
+      return usBetween(then, &now);
+  }
+
+  uint64_t elapsedMs(std::chrono::high_resolution_clock::time_point start)
+  {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count();
   }
 
   bool isBefore(const struct timeval *first,
@@ -625,4 +659,81 @@ namespace rfb {
                     sizeof(iecPrefixes)/sizeof(*iecPrefixes),
                     precision);
   }
+
+  std::string get_default_name(const std::string& str) {
+    std::string default_name =str;
+    //Remove IP and other network info since only username needed
+    auto atPos = default_name.find('@');
+    if (atPos != std::string::npos) {
+      default_name.erase(atPos);
+    }
+
+    if (default_name.empty()) {
+      default_name = "username_unavailable";
+    }
+    else {
+      // Replace special characters
+      for (size_t i = 0; i < default_name.length(); i++) {
+        if (default_name[i] == '.' || default_name[i] == ':') {
+          default_name[i] = '_';
+        }
+      }
+    }
+
+    return default_name;
+
+  }
+  std::string formatUsersToJson(const std::vector<SessionInfo> & users)
+  {
+    std::string usersList = "[";
+    bool firstUser = true;
+    for (const auto&[userName, connectionTime] : users)
+    {
+      std::string username =userName;
+      time_t connTime = connectionTime;
+      char timeStr[32];
+      strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", gmtime(&connTime));
+
+      if (!firstUser) {
+        usersList.append( ",");
+      }
+      firstUser = false;
+
+      std::string userEntry = "{\"username\":\"";
+      userEntry.append(username);
+      userEntry.append( "\", \"connected_since\":\"");
+      userEntry.append(timeStr);
+      userEntry.append("\"}");
+
+      usersList.append(userEntry);
+    }
+    usersList += "]";
+    usersList = "{\"users\": " + usersList + "} ";
+    return usersList;
+  }
+
+  int64_t monotonicNowNs() noexcept
+  {
+      timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      return now.tv_sec * 1000000000LL + now.tv_nsec;
+  }
+
+  bool iceFailedFor(int64_t failedSinceNs, int64_t nowNs, int64_t graceNs) noexcept
+  {
+      if (failedSinceNs == 0)
+          return false;
+      return (nowNs - failedSinceNs) > graceNs;
+  }
+
+    template unsigned msBetween<timeval>(const timeval *first, const timeval *second);
+    template unsigned msBetween<timespec>(const timespec *first, const timespec *second);
+    template uint64_t usBetween<timeval>(const timeval *first, const timeval *second);
+    template uint64_t usBetween<timespec>(const timespec *first, const timespec *second);
+
+    template unsigned msSince<timeval>(const timeval *then);
+    template unsigned msSince<timespec>(const timespec *then);
+    template uint64_t usSince<timeval>(const timeval *then);
+    template uint64_t usSince<timespec>(const timespec *then);
 };
+

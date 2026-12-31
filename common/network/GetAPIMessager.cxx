@@ -20,14 +20,18 @@
 
 #include <inttypes.h>
 #include <network/GetAPI.h>
+#include <network/GetAPIEnums.h>
 #include <network/jsonescape.h>
+#include <os/CpuStats.h>
 #include <rfb/ConnParams.h>
 #include <rfb/EncodeManager.h>
 #include <rfb/LogWriter.h>
 #include <rfb/JpegCompressor.h>
 #include <rfb/xxhash.h>
 #include <stdio.h>
-#include <stdlib.h>
+#include <string>
+#include <utility>
+#include <fmt/format.h>
 
 using namespace network;
 using namespace rfb;
@@ -55,48 +59,60 @@ static const struct TightJPEGConfiguration conf[10] = {
 GetAPIMessager::GetAPIMessager(const char *passwdfile_): passwdfile(passwdfile_),
 					screenW(0), screenH(0), screenHash(0),
 					cachedW(0), cachedH(0), cachedQ(0),
-					ownerConnected(0), activeUsers(0) {
+					ownerConnected(0), activeUsers(0),
+					sessionsInfo( "{\"users\":[]}"){
 
-	pthread_mutex_init(&screenMutex, NULL);
-	pthread_mutex_init(&userMutex, NULL);
-	pthread_mutex_init(&statMutex, NULL);
-	pthread_mutex_init(&frameStatMutex, NULL);
-	pthread_mutex_init(&userInfoMutex, NULL);
+	pthread_mutex_init(&screenMutex, nullptr);
+	pthread_mutex_init(&userMutex, nullptr);
+	pthread_mutex_init(&statMutex, nullptr);
+	pthread_mutex_init(&frameStatMutex, nullptr);
+	pthread_mutex_init(&userInfoMutex, nullptr);
 
 	serverFrameStats.inprogress = 0;
 }
 
 // from main thread
 void GetAPIMessager::mainUpdateScreen(rfb::PixelBuffer *pb) {
-	if (pthread_mutex_trylock(&screenMutex))
-		return;
+    if (!pb)
+        return;
 
-	int stride;
-	const rdr::U8 * const buf = pb->getBuffer(pb->getRect(), &stride);
+    if (pthread_mutex_trylock(&screenMutex))
+        return;
 
-	if (pb->width() != screenW || pb->height() != screenH) {
-		screenHash = 0;
-		screenW = pb->width();
-		screenH = pb->height();
-		screenPb.setPF(pb->getPF());
-		screenPb.setSize(screenW, screenH);
+    int stride;
+    TRACE_STOPWATCH(shotstart);
 
-		cachedW = cachedH = cachedQ = 0;
-		cachedJpeg.clear();
-	}
+    const rdr::U8 *const buf = pb->getBuffer(pb->getRect(), &stride);
 
-	const uint64_t newHash = XXH64(buf, pb->area() * 4, 0);
-	if (newHash != screenHash) {
-		cachedW = cachedH = cachedQ = 0;
-		cachedJpeg.clear();
+    if (pb->width() != screenW || pb->height() != screenH) {
+        screenHash = 0;
+        screenW = pb->width();
+        screenH = pb->height();
+        screenPb.setPF(pb->getPF());
+        screenPb.setSize(screenW, screenH);
 
-		screenHash = newHash;
-		rdr::U8 *rw = screenPb.getBufferRW(screenPb.getRect(), &stride);
-		memcpy(rw, buf, screenW * screenH * 4);
-		screenPb.commitBufferRW(screenPb.getRect());
-	}
+        cachedW = cachedH = cachedQ = 0;
+        cachedJpeg.clear();
+    }
 
-	pthread_mutex_unlock(&screenMutex);
+    const uint64_t newHash = XXH64(buf, pb->area() * 4, 0);
+    if (newHash != screenHash) {
+        cachedW = cachedH = cachedQ = 0;
+        cachedJpeg.clear();
+
+        screenHash = newHash;
+        rdr::U8 *rw = screenPb.getBufferRW(screenPb.getRect(), &stride);
+        memcpy(rw, buf, screenW * screenH * 4);
+        screenPb.commitBufferRW(screenPb.getRect());
+    }
+
+    if (!pthread_mutex_lock(&frameStatMutex)) {
+        serverFrameStats.shot = msSince(&shotstart);
+        pthread_mutex_unlock(&frameStatMutex);
+    }
+
+    TRACE_STOPWATCH_PRINT_MS(vlog, shotstart);
+    pthread_mutex_unlock(&screenMutex);
 }
 
 void GetAPIMessager::mainUpdateBottleneckStats(const char userid[], const char stats[]) {
@@ -121,7 +137,7 @@ void GetAPIMessager::mainUpdateServerFrameStats(uint8_t changedPerc,
 	uint32_t all, uint32_t jpeg, uint32_t webp, uint32_t analysis,
 	uint32_t jpegarea, uint32_t webparea,
 	uint16_t njpeg, uint16_t nwebp,
-	uint16_t enc, uint16_t scale, uint16_t shot,
+	uint16_t enc, uint16_t scale,
 	uint16_t w, uint16_t h) {
 
 	if (pthread_mutex_lock(&frameStatMutex))
@@ -138,7 +154,6 @@ void GetAPIMessager::mainUpdateServerFrameStats(uint8_t changedPerc,
 	serverFrameStats.nwebp = nwebp;
 	serverFrameStats.enc = enc;
 	serverFrameStats.scale = scale;
-	serverFrameStats.shot = shot;
 	serverFrameStats.w = w;
 	serverFrameStats.h = h;
 
@@ -171,38 +186,60 @@ void GetAPIMessager::mainUpdateUserInfo(const uint8_t ownerConn, const uint8_t n
 	pthread_mutex_unlock(&userInfoMutex);
 }
 
+void GetAPIMessager::mainUpdateSessionsInfo(std::string newSessionsInfo)
+{
+	 std::unique_lock<std::mutex> lock (sessionInfoMutex,std::defer_lock);
+	if (!lock.try_lock())
+		return;
+	sessionsInfo = std::move(newSessionsInfo);
+	lock.unlock();
+}
+
 // from network threads
 uint8_t *GetAPIMessager::netGetScreenshot(uint16_t w, uint16_t h,
-	const uint8_t q, const bool dedup,
-	uint32_t &len, uint8_t *staging) {
+	const uint8_t q, const bool dedup, uint32_t &len) {
+#define MALLOC(BUF, SIZE)											\
+	BUF = static_cast<uint8_t *>(malloc(SIZE));						\
+	if (!BUF) {														\
+		vlog.error("Failed to allocate screenshot staging buffer");	\
+		pthread_mutex_unlock(&screenMutex);							\
+																	\
+		return nullptr;												\
+	}
 
-	uint8_t *ret = NULL;
+	static constexpr size_t MAX_LEN = 16;
+	static constexpr size_t MAX_BUFFER_SIZE = 1024 * 1024 * 8;
+	uint8_t *ret = nullptr;
 	len = 0;
 
-	if (w > screenW)
-		w = screenW;
-	if (h > screenH)
-		h = screenH;
-
-	if (!screenW || !screenH)
-		vlog.error("Screenshot requested but no screenshot exists (screen hasn't been viewed)");
-
-	if (!w || !h || q > 9 || !staging)
-		return NULL;
+	if (q > 9)
+		return nullptr;
 
 	if (pthread_mutex_lock(&screenMutex))
-		return NULL;
+	    return nullptr;
 
-	if (w == cachedW && h == cachedH && q == cachedQ) {
+    if (w > screenW)
+        w = screenW;
+    if (h > screenH)
+        h = screenH;
+
+    if (!w || !h) {
+        vlog.error("Screenshot requested but no screenshot exists (screen hasn't been viewed)");
+        pthread_mutex_unlock(&screenMutex);
+
+        return nullptr;
+    }
+
+    if (w == cachedW && h == cachedH && q == cachedQ) {
 		if (dedup) {
+		    MALLOC(ret, MAX_LEN + 1);
 			// Return the hash of the unchanged image
-			sprintf((char *) staging, "%" PRIx64, screenHash);
-			ret = staging;
-			len = 16;
+			snprintf((char *) ret, MAX_LEN + 1, "%016" PRIx64, screenHash);
+			len = MAX_LEN;
 		} else {
 			// Return the cached image
 			len = cachedJpeg.size();
-			ret = staging;
+		    MALLOC(ret, len);
 			memcpy(ret, &cachedJpeg[0], len);
 
 			vlog.info("Returning cached screenshot");
@@ -210,24 +247,23 @@ uint8_t *GetAPIMessager::netGetScreenshot(uint16_t w, uint16_t h,
 	} else {
 		// Encode the new JPEG, cache it
 		JpegCompressor jc;
-		int quality, subsampling;
 
-		quality = conf[q].quality;
-		subsampling = conf[q].subsampling;
+		const int quality = conf[q].quality;
+		const int subsampling = conf[q].subsampling;
 
 		jc.clear();
 		int stride;
 
 		if (w != screenW || h != screenH) {
-			float xdiff = w / (float) screenW;
-			float ydiff = h / (float) screenH;
+			const float xdiff = w / (float) screenW;
+			const float ydiff = h / (float) screenH;
 			const float diff = xdiff < ydiff ? xdiff : ydiff;
 
 			const uint16_t neww = screenW * diff;
 			const uint16_t newh = screenH * diff;
 
 			const PixelBuffer *scaled = progressiveBilinearScale(&screenPb, neww, newh, diff);
-			const rdr::U8 * const buf = scaled->getBuffer(scaled->getRect(), &stride);
+            const rdr::U8 *const buf = scaled->getBuffer(scaled->getRect(), &stride);
 
 			jc.compress(buf, stride, scaled->getRect(),
 					scaled->getPF(), quality, subsampling);
@@ -239,7 +275,7 @@ uint8_t *GetAPIMessager::netGetScreenshot(uint16_t w, uint16_t h,
 
 			vlog.info("Returning scaled screenshot");
 		} else {
-			const rdr::U8 * const buf = screenPb.getBuffer(screenPb.getRect(), &stride);
+            const rdr::U8 *const buf = screenPb.getBuffer(screenPb.getRect(), &stride);
 
 			jc.compress(buf, stride, screenPb.getRect(),
 					screenPb.getPF(), quality, subsampling);
@@ -255,13 +291,25 @@ uint8_t *GetAPIMessager::netGetScreenshot(uint16_t w, uint16_t h,
 		cachedH = h;
 
 		len = cachedJpeg.size();
-		ret = staging;
+		if (len > MAX_BUFFER_SIZE) {
+			vlog.error("Encoded screenshot (%zu bytes) exceeds the %zu byte staging buffer, refusing to send",
+			           cachedJpeg.size(), MAX_BUFFER_SIZE);
+
+			cachedJpeg.clear();
+			cachedQ = cachedW = cachedH = 0;
+
+			pthread_mutex_unlock(&screenMutex);
+			return nullptr;
+		}
+
+		MALLOC(ret, len);
 		memcpy(ret, &cachedJpeg[0], len);
 	}
 
 	pthread_mutex_unlock(&screenMutex);
 
 	return ret;
+#undef MALLOC
 }
 
 uint8_t GetAPIMessager::netAddUser(const char name[], const char pw[],
@@ -314,7 +362,11 @@ uint8_t GetAPIMessager::netAddUser(const char name[], const char pw[],
                                                                  set->num * sizeof(struct kasmpasswd_entry_t));
         set->entries[s] = act.data;
 
-        writekasmpasswd(passwdfile, set);
+        if (write_kasm_passwd(passwdfile, set)) {
+            vlog.error("Failed to write password file while creating user %s", name);
+            ret = 0;
+            goto out;
+        }
         vlog.info("User %s created", name);
 out:
 	pthread_mutex_unlock(&userMutex);
@@ -336,8 +388,7 @@ uint8_t GetAPIMessager::netRemoveUser(const char name[]) {
 
 	struct kasmpasswd_t *set = readkasmpasswd(passwdfile);
 	bool found = false;
-	unsigned s;
-	for (s = 0; s < set->num; s++) {
+	for (unsigned s = 0; s < set->num; s++) {
 		if (!strcmp(set->entries[s].user, name)) {
 			set->entries[s].user[0] = '\0';
 			found = true;
@@ -346,17 +397,14 @@ uint8_t GetAPIMessager::netRemoveUser(const char name[]) {
 	}
 
 	if (found) {
-		writekasmpasswd(passwdfile, set);
-		vlog.info("User %s removed", name);
+		if (write_kasm_passwd(passwdfile, set)) {
+			vlog.error("Failed to write password file while removing user %s", name);
+			found = false;
+		} else {
+			vlog.info("User %s removed", name);
+		}
 	} else {
 		vlog.error("Tried to remove nonexistent user %s", name);
-
-		pthread_mutex_unlock(&userMutex);
-
-		free(set->entries);
-		free(set);
-
-		return 0;
 	}
 
 	pthread_mutex_unlock(&userMutex);
@@ -364,7 +412,7 @@ uint8_t GetAPIMessager::netRemoveUser(const char name[]) {
 	free(set->entries);
 	free(set);
 
-	return 1;
+	return found ? 1 : 0;
 }
 
 uint8_t GetAPIMessager::netUpdateUser(const char name[], const uint64_t mask,
@@ -390,8 +438,7 @@ uint8_t GetAPIMessager::netUpdateUser(const char name[], const uint64_t mask,
 
 	struct kasmpasswd_t *set = readkasmpasswd(passwdfile);
 	bool found = false;
-	unsigned s;
-	for (s = 0; s < set->num; s++) {
+	for (unsigned s = 0; s < set->num; s++) {
 		if (!strcmp(set->entries[s].user, name)) {
 			if (mask & USER_UPDATE_READ_MASK)
 				set->entries[s].read = read;
@@ -408,17 +455,14 @@ uint8_t GetAPIMessager::netUpdateUser(const char name[], const uint64_t mask,
 	}
 
 	if (found) {
-		writekasmpasswd(passwdfile, set);
-		vlog.info("User %s permissions updated", name);
+		if (write_kasm_passwd(passwdfile, set)) {
+			vlog.error("Failed to write password file while updating user %s", name);
+			found = false;
+		} else {
+			vlog.info("User %s permissions updated", name);
+		}
 	} else {
 		vlog.error("Tried to update nonexistent user %s", name);
-
-		pthread_mutex_unlock(&userMutex);
-
-		free(set->entries);
-		free(set);
-
-		return 0;
 	}
 
 	pthread_mutex_unlock(&userMutex);
@@ -426,7 +470,7 @@ uint8_t GetAPIMessager::netUpdateUser(const char name[], const uint64_t mask,
 	free(set->entries);
 	free(set);
 
-	return 1;
+	return found ? 1 : 0;
 }
 
 uint8_t GetAPIMessager::netAddOrUpdateUser(const struct kasmpasswd_entry_t *entry) {
@@ -454,14 +498,18 @@ uint8_t GetAPIMessager::netAddOrUpdateUser(const struct kasmpasswd_entry_t *entr
 	        vlog.info("User %s created", entry->user);
         }
 
-	writekasmpasswd(passwdfile, set);
+	uint8_t res = 1;
+	if (write_kasm_passwd(passwdfile, set)) {
+		vlog.error("Failed to write password file for user %s", entry->user);
+		res = 0;
+	}
 
 	pthread_mutex_unlock(&userMutex);
 
 	free(set->entries);
 	free(set);
 
-	return 1;
+	return res;
 
 }
 
@@ -472,7 +520,6 @@ void GetAPIMessager::netGetUsers(const char **outptr) {
     { "user": "username", "write": true, "owner": true }
 ]
 */
-	char *buf;
 	char escapeduser[USERNAME_LEN * 2];
 
 	if (pthread_mutex_lock(&userMutex)) {
@@ -482,13 +529,12 @@ void GetAPIMessager::netGetUsers(const char **outptr) {
 
 	struct kasmpasswd_t *set = readkasmpasswd(passwdfile);
 
-	buf = (char *) calloc(set->num, 80);
+	auto *buf = (char *) calloc(set->num, 80);
 	FILE *f = fmemopen(buf, set->num * 80, "w");
 
 	fprintf(f, "[\n");
 
-	unsigned s;
-	for (s = 0; s < set->num; s++) {
+	for (unsigned s = 0; s < set->num; s++) {
 		JSON_escape(set->entries[s].user, escapeduser);
 
 		fprintf(f, "    { \"user\": \"%s\", \"read\": %s, \"write\": %s, \"owner\": %s }",
@@ -514,6 +560,12 @@ void GetAPIMessager::netGetUsers(const char **outptr) {
 	*outptr = buf;
 }
 
+
+const std::string_view GetAPIMessager::netGetSessions()
+{
+	return sessionsInfo;
+}
+
 void GetAPIMessager::netGetBottleneckStats(char *buf, uint32_t len) {
 /*
 {
@@ -527,7 +579,7 @@ void GetAPIMessager::netGetBottleneckStats(char *buf, uint32_t len) {
 }
 */
 	std::map<std::string, std::string>::const_iterator it;
-	const char *prev = NULL;
+    const char *prev = nullptr;
 	FILE *f;
 
 	if (pthread_mutex_lock(&statMutex)) {
@@ -545,12 +597,12 @@ void GetAPIMessager::netGetBottleneckStats(char *buf, uint32_t len) {
 
 	fprintf(f, "{\n");
 
-	for (it = bottleneckStats.begin(); it != bottleneckStats.end(); it++) {
+	for (auto it = bottleneckStats.begin(); it != bottleneckStats.end(); it++) {
 		// user@127.0.0.1_1627311208.791752::websocket
 		const char *id = it->first.c_str();
 		const char *data = it->second.c_str();
 
-		const char *at = strchr(id, '@');
+		const char *at = strrchr(id, '@');
 		if (!at)
 			continue;
 
@@ -607,8 +659,7 @@ void GetAPIMessager::netGetFrameStats(char *buf, uint32_t len) {
 	}
 }
 */
-	std::map<std::string, clientFrameStats_t>::const_iterator it;
-	unsigned i = 0;
+    unsigned i = 0;
 	FILE *f;
 
 	if (pthread_mutex_lock(&frameStatMutex)) {
@@ -659,7 +710,7 @@ void GetAPIMessager::netGetFrameStats(char *buf, uint32_t len) {
 
 	fprintf(f, "\t\"client_side\" : [\n");
 
-	for (it = clientFrameStats.begin(); it != clientFrameStats.end(); it++, i++) {
+	for (auto it = clientFrameStats.begin(); it != clientFrameStats.end(); it++, i++) {
 		const char *id = it->first.c_str();
 		const clientFrameStats_t &s = it->second;
 
@@ -740,12 +791,10 @@ uint8_t GetAPIMessager::netRequestFrameStats(USER_ACTION what, const char *clien
 }
 
 uint8_t GetAPIMessager::netOwnerConnected() {
-	uint8_t ret;
-
 	if (pthread_mutex_lock(&userInfoMutex))
 		return 0;
 
-	ret = ownerConnected;
+	uint8_t ret = ownerConnected;
 
 	pthread_mutex_unlock(&userInfoMutex);
 
@@ -753,12 +802,10 @@ uint8_t GetAPIMessager::netOwnerConnected() {
 }
 
 uint8_t GetAPIMessager::netNumActiveUsers() {
-	uint8_t ret;
-
 	if (pthread_mutex_lock(&userInfoMutex))
 		return 0;
 
-	ret = activeUsers;
+	uint8_t ret = activeUsers;
 
 	pthread_mutex_unlock(&userInfoMutex);
 
@@ -766,12 +813,10 @@ uint8_t GetAPIMessager::netNumActiveUsers() {
 }
 
 uint8_t GetAPIMessager::netGetClientFrameStatsNum() {
-	uint8_t ret;
-
 	if (pthread_mutex_lock(&frameStatMutex))
 		return 0;
 
-	ret = clientFrameStats.size();
+	uint8_t ret = clientFrameStats.size();
 
 	pthread_mutex_unlock(&frameStatMutex);
 
@@ -779,24 +824,20 @@ uint8_t GetAPIMessager::netGetClientFrameStatsNum() {
 }
 
 uint8_t GetAPIMessager::netServerFrameStatsReady() {
-	uint8_t ret;
-
 	if (pthread_mutex_lock(&frameStatMutex))
 		return 0;
 
-	ret = serverFrameStats.w != 0;
+	uint8_t ret = serverFrameStats.w != 0;
 
 	pthread_mutex_unlock(&frameStatMutex);
 
 	return ret;
 }
 
-void GetAPIMessager::netUdpUpgrade(void *client, uint32_t ip) {
-	// Return 1 for success
+
+void GetAPIMessager::netClearClipboard() {
 	action_data act;
-	act.action = UDP_UPGRADE;
-	act.udp.client = client;
-	act.udp.ip = ip;
+	act.action = CLEAR_CLIPBOARD;
 
 	// Send it in
 	if (pthread_mutex_lock(&userMutex))
@@ -805,4 +846,88 @@ void GetAPIMessager::netUdpUpgrade(void *client, uint32_t ip) {
 	actionQueue.push_back(act);
 
 	pthread_mutex_unlock(&userMutex);
+}
+
+void GetAPIMessager::netUpdateSystemStats() {
+	const auto host_cpu_usage = SystemStats::get_cpu_usage();
+	const auto mem_stats = system_stats.get_mem_stats();
+	const auto io_stats = system_stats.get_io_stats();
+	const auto cgroup_limits = CgroupStats::get_limits();
+	const auto cgroup_cpu_stats = CpuStats::get_cpu_stats(cgroup_limits);
+
+	fmt::memory_buffer buf;
+
+	fmt::format_to(std::back_inserter(buf),
+	               "{{\n"
+	               "\t\"cpu\":{{\n"
+	               "\t\t\"usage_percent\": {},\n"
+	               "\t\t\"has_cgroup_usage\": {},\n"
+	               "\t\t\"cgroup_usage_percent\": {},\n"
+	               "\t\t\"cgroup_available_percent\": {},\n"
+	               "\t\t\"cgroup_effective_cores\": {},\n"
+	               "\t\t\"cgroup_usage_usec\": {},\n"
+	               "\t\t\"cgroup_user_usec\": {},\n"
+	               "\t\t\"cgroup_system_usec\": {}}},\n"
+	               "\t\"memory\":{{\n"
+	               "\t\t\"total\": {},\n"
+	               "\t\t\"free\": {},\n"
+	               "\t\t\"cached\": {},\n"
+	               "\t\t\"used\": {}}},\n"
+	               "\t\"cgroup\":{{\n"
+	               "\t\t\"has_mem_limit\": {},\n"
+	               "\t\t\"mem_limit\": {},\n"
+	               "\t\t\"has_cpu_limit\": {},\n"
+	               "\t\t\"cpu_limit_cores\": {},\n"
+	               "\t\t\"has_cpu_weight\": {},\n"
+	               "\t\t\"cpu_weight\": {},\n"
+	               "\t\t\"has_cpu_affinity\": {},\n"
+	               "\t\t\"cpu_affinity\": \"{}\"}},\n"
+	               "\t\"cpu_throttling\":{{\n"
+	               "\t\t\"available\": {},\n"
+	               "\t\t\"has_throttling\": {},\n"
+	               "\t\t\"nr_periods\": {},\n"
+	               "\t\t\"nr_throttled\": {},\n"
+	               "\t\t\"throttled_usec\": {},\n"
+	               "\t\t\"throttled_percent\": {}}},\n"
+	               "\t\"io_stats\":{{\n",
+	               host_cpu_usage, cgroup_cpu_stats.available,
+	               cgroup_cpu_stats.usage_percent, cgroup_cpu_stats.availability_percent,
+	               cgroup_cpu_stats.effective_cores, cgroup_cpu_stats.usage_usec,
+	               cgroup_cpu_stats.user_usec, cgroup_cpu_stats.system_usec,
+	               mem_stats.total, mem_stats.free, mem_stats.cached, mem_stats.used,
+	               cgroup_limits.has_mem_limit, cgroup_limits.mem_limit,
+	               cgroup_limits.has_cpu_limit, cgroup_limits.cpu_limit_cores,
+	               cgroup_limits.has_cpu_weight, cgroup_limits.cpu_weight,
+	               cgroup_limits.has_cpu_affinity, cgroup_limits.cpu_affinity,
+	               cgroup_cpu_stats.available, cgroup_cpu_stats.has_throttling, cgroup_cpu_stats.nr_periods,
+	               cgroup_cpu_stats.nr_throttled, cgroup_cpu_stats.throttled_usec,
+	               cgroup_cpu_stats.throttled_percent);
+
+	for (size_t i = 0; i < io_stats.size(); ++i) {
+		const auto& dev_io_stats = io_stats[i];
+		fmt::format_to(std::back_inserter(buf),
+			"\t\t\"{}\": {{\n"
+			"\t\t\t\"bytes_read\": {},\n"
+			"\t\t\t\"bytes_read_per_sec\": {},\n"
+			"\t\t\t\"bytes_written\": {},\n"
+			"\t\t\t\"bytes_written_per_sec\": {},\n"
+			"\t\t\t\"iowait\": {} }}{}\n",
+			dev_io_stats.disk_name, dev_io_stats.bytes_read, dev_io_stats.bytes_read_per_sec, dev_io_stats.bytes_written,  dev_io_stats.bytes_written_per_sec, dev_io_stats.iowait, i + 1 < io_stats.size() ? "," : "");
+	}
+
+	fmt::format_to(std::back_inserter(buf), "}}}}\n");
+
+	std::lock_guard lock(system_stats_mutex);
+
+	systems_stats_json = fmt::to_string(buf);
+}
+
+void GetAPIMessager::netGetSystemStats(const char **ptr, uint32_t *len) {
+	thread_local std::string local_copy;
+
+	std::lock_guard lock(system_stats_mutex);
+	local_copy = systems_stats_json;
+
+	*ptr = local_copy.c_str();
+	*len = local_copy.size();
 }

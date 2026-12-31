@@ -29,6 +29,8 @@
 #include <pwd.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <sys/utsname.h>
 
@@ -40,6 +42,7 @@
 #include <rfb/ServerCore.h>
 
 #include "XserverDesktop.h"
+#include "vncAtSpi.h"
 #include "vncBlockHandler.h"
 #include "vncExtInit.h"
 #include "vncHooks.h"
@@ -49,6 +52,9 @@
 
 extern "C" {
 void vncSetGlueContext(int screenIndex);
+
+extern int wakeuppipe[2];
+extern struct sockaddr_un unixrelayclients[MAX_UNIX_RELAYS];
 }
 
 using namespace rfb;
@@ -74,7 +80,7 @@ XserverDesktop::XserverDesktop(int screenIndex_,
                                std::list<network::SocketListener*> listeners_,
                                const char* name, const rfb::PixelFormat &pf,
                                int width, int height,
-                               void* fbptr, int stride)
+                               void* fbptr, int stride, const video_encoders::EncoderProbe &probe)
   : screenIndex(screenIndex_),
     server(0), listeners(listeners_),
     directFbptr(true),
@@ -82,7 +88,7 @@ XserverDesktop::XserverDesktop(int screenIndex_,
 {
   format = pf;
 
-  server = new VNCServerST(name, this);
+  server = new VNCServerST(name, this, probe);
   setFramebuffer(width, height, fbptr, stride);
   server->setQueryConnectionHandler(this);
 
@@ -146,6 +152,9 @@ void XserverDesktop::setFramebuffer(int w, int h, void* fbptr, int stride_)
 
 void XserverDesktop::refreshScreenLayout()
 {
+    if (resizing) {
+        return;
+    }
   vncSetGlueContext(screenIndex);
   server->setScreenLayout(::computeScreenLayout(&outputIdMap));
 }
@@ -178,6 +187,11 @@ XserverDesktop::queryConnection(network::Socket* sock,
   queryConnectTimer.start(queryConnectTimeout * 1000);
 
   return rfb::VNCServerST::PENDING;
+}
+
+void XserverDesktop::clearLocalClipboards()
+{
+  vncClearLocalClipboards();
 }
 
 void XserverDesktop::announceClipboard(bool available)
@@ -307,6 +321,50 @@ void XserverDesktop::handleSocketEvent(int fd, bool read, bool write)
 {
   try {
     if (read) {
+
+      if (fd == wakeuppipe[0]) {
+        unsigned char buf;
+        while (::read(fd, &buf, 1) > 0);
+
+        server->refreshClients();
+        return;
+      }
+
+      if (fd >= 0 && fd == vncAtSpiGetFd()) {
+          unsigned char buf;
+          while (::read(fd, &buf, 1) > 0);
+
+          TapFocusInfo info;
+          while (vncAtSpiGetFocusState(&info))
+              announceTextInputFocus(info);
+
+          TextInputFields fields;
+          while (vncAtSpiGetTextInputFields(&fields))
+              announceTextInputFields(fields);
+
+          return;
+      }
+
+      unsigned i;
+      for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+        if (unixrelays[i] == -1)
+            break;
+        if (fd == unixrelays[i]) {
+            do {
+                struct sockaddr_un client;
+                socklen_t addrlen = sizeof(struct sockaddr_un);
+                const ssize_t len = recvfrom(unixrelays[i], unixbuf, sizeof(unixbuf),
+                                         MSG_DONTWAIT,
+                                         (struct sockaddr *) &client, &addrlen);
+                if (len <= 0)
+                    break;
+                memcpy(&unixrelayclients[i], &client, addrlen);
+                server->sendUnixRelayData(unixrelaynames[i], unixbuf, len);
+            } while (1);
+            return;
+        }
+      }
+
       if (handleListenerEvent(fd, &listeners, server))
         return;
     }
@@ -390,7 +448,7 @@ void XserverDesktop::blockHandler(int* timeout)
         delete (*i);
       } else {
         /* Update existing NotifyFD to listen for write (or not) */
-        vncSetNotifyFd(fd, screenIndex, true, (*i)->outStream().bufferUsage() > 0);
+        vncSetNotifyFd(fd, screenIndex, true, (*i)->outStream().hasBufferedData());
       }
     }
 
@@ -461,21 +519,107 @@ void XserverDesktop::approveConnection(uint32_t opaqueId, bool accept,
 //
 // SDesktop callbacks
 
-void XserverDesktop::pointerEvent(const Point& pos, const Point& abspos, int buttonMask,
+void XserverDesktop::pointerEvent(const Point& pos, int buttonMask,
                                   const bool skipClick, const bool skipRelease, int scrollX, int scrollY)
 {
   if (scrollX == 0 && scrollY == 0) {
-    if (pos.equals(abspos)) {
-      vncPointerMove(pos.x + vncGetScreenX(screenIndex), pos.y + vncGetScreenY(screenIndex));
-    } else {
-      vncPointerMoveRelative(pos.x, pos.y,
-                           abspos.x + vncGetScreenX(screenIndex),
-                           abspos.y + vncGetScreenY(screenIndex));
-    }
+    vncPointerMove(pos.x + vncGetScreenX(screenIndex), pos.y + vncGetScreenY(screenIndex));
     vncPointerButtonAction(buttonMask, skipClick, skipRelease);
   } else {
     vncScroll(scrollX, scrollY);
   }
+}
+
+void XserverDesktop::directMouseEvent(int dx, int dy, int buttonMask,
+                                       int scrollX, int scrollY)
+{
+  directMouseEventWithPosition(dx, dy, buttonMask, scrollX, scrollY);
+}
+
+void XserverDesktop::touchEvent(int x, int y, int type, uint32_t id) {
+    vncTouchEvent(x, y, type, id);
+}
+
+static u_int16_t clampU16(int v) {
+    return v < 0 ? 0 : v > 65535 ? 65535 : v;
+}
+
+void XserverDesktop::announceTextInputFocus(const TapFocusInfo &info) {
+    vlog.debug("AT-SPI text input focus: %s%s, caret %d,%d %dx%d, field %d,%d %dx%d",
+        info.focused ? "gained" : "lost",
+        info.tapped ? " (tapped)" : "",
+        info.caret.x,
+        info.caret.y,
+        info.caret.w,
+        info.caret.h,
+        info.field.x,
+        info.field.y,
+        info.field.w,
+        info.field.h);
+
+    rfb::Rect caret{clampU16(info.caret.x), clampU16(info.caret.y), clampU16(info.caret.x + info.caret.w), clampU16(info.caret.y + info.caret.h)};
+    rfb::Rect field{clampU16(info.field.x), clampU16(info.field.y), clampU16(info.field.x + info.field.w), clampU16(info.field.y + info.field.h)};
+
+    server->announceTextInputFocus(info.focused != 0, info.tapped != 0, info.touchId, caret, field);
+}
+
+void XserverDesktop::announceTextInputFields(const TextInputFields &fields) {
+    std::vector<rfb::Rect> rects;
+    rects.reserve(fields.count);
+    for (int i = 0; i < fields.count; i++) {
+        const TextFieldRect &r = fields.rects[i];
+        rects.emplace_back(clampU16(r.x), clampU16(r.y), clampU16(r.x + r.w), clampU16(r.y + r.h));
+    }
+
+    vlog.debug("AT-SPI text input fields: %d field(s)", static_cast<int>(rects.size()));
+    server->announceTextInputFields(rects);
+}
+
+rfb::Point XserverDesktop::directMouseEventWithPosition(int dx, int dy,
+                                       int buttonMask, int scrollX, int scrollY)
+{
+  // Move the X11 cursor via XTest (relative injection).
+  // buttonMask uses standard VNC convention (bit 0=left, 1=middle, 2=right)
+  // which matches X11 button numbering directly, so no remapping is needed.
+  int cursorX, cursorY;
+  vncGetPointerPos(&cursorX, &cursorY);
+
+  if (scrollX == 0 && scrollY == 0) {
+    const int screenX = vncGetScreenX(screenIndex);
+    const int screenY = vncGetScreenY(screenIndex);
+    const int maxX = screenX + width() - 1;
+    const int maxY = screenY + height() - 1;
+
+    cursorX += dx;
+    cursorY += dy;
+
+    if (cursorX < screenX)
+      cursorX = screenX;
+    else if (cursorX > maxX)
+      cursorX = maxX;
+
+    if (cursorY < screenY)
+      cursorY = screenY;
+    else if (cursorY > maxY)
+      cursorY = maxY;
+
+    vncPointerMoveRelative(dx, dy, cursorX, cursorY);
+
+    bool skipclick = false, skiprelease = false;
+    server->getDLPRegionSkipFlags(rfb::Point(cursorX - screenX,
+                                             cursorY - screenY),
+                                  skipclick, skiprelease);
+
+    vncPointerButtonAction(buttonMask, skipclick, skiprelease);
+  } else {
+    vncScroll(scrollX, scrollY);
+  }
+
+  rfb::Point cursorPos(cursorX - vncGetScreenX(screenIndex),
+                       cursorY - vncGetScreenY(screenIndex));
+  oldCursorPos = cursorPos;
+  server->setCursorPos(cursorPos, false);
+  return cursorPos;
 }
 
 unsigned int XserverDesktop::setScreenLayout(int fb_width, int fb_height,
@@ -491,6 +635,7 @@ unsigned int XserverDesktop::setScreenLayout(int fb_width, int fb_height,
   vncSetGlueContext(screenIndex);
   const unsigned int ret = ::setScreenLayout(fb_width, fb_height, layout, &outputIdMap);
   resizing = false;
+  refreshScreenLayout();
   return ret;
 }
 
@@ -540,4 +685,22 @@ bool XserverDesktop::handleTimeout(Timer* t)
   }
 
   return false;
+}
+
+void XserverDesktop::receivedUnixRelayData(const char name[], const unsigned char *buf,
+                                           const unsigned len)
+{
+  unsigned i;
+  for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+    if (unixrelays[i] == -1)
+      break;
+    if (strcmp(name, unixrelaynames[i]))
+      continue;
+
+    if (sendto(unixrelays[i], buf, len, 0,
+               (struct sockaddr *) &unixrelayclients[i], sizeof(struct sockaddr_un)) == -1)
+      vlog.error("Error writing unix relay data to %s", name);
+
+    break;
+  }
 }

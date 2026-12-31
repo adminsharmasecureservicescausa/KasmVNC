@@ -17,8 +17,10 @@
  * USA.
  */
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <errno.h>
 
 #include <set>
@@ -31,25 +33,29 @@
 #include <rfb/util.h>
 #include <rfb/ServerCore.h>
 #include <rdr/HexOutStream.h>
-#include <rfb/LogWriter.h>
 #include <rfb/Hostname.h>
 #include <rfb/Region.h>
 #include <rfb/ledStates.h>
+#include <rfb/Watermark.h>
 #include <network/iceip.h>
 #include <network/TcpSocket.h>
 #include <network/UnixSocket.h>
 
+#include <rfb/encoders/EncoderProbe.h>
+#include "RandrGlue.h"
+#include "XorgGlue.h"
 #include "XserverDesktop.h"
+#include "vncAtSpi.h"
+#include "vncBlockHandler.h"
 #include "vncExtInit.h"
 #include "vncHooks.h"
-#include "vncBlockHandler.h"
 #include "vncSelection.h"
-#include "XorgGlue.h"
-#include "RandrGlue.h"
 #include "xorg-version.h"
 
 extern "C" {
 void vncSetGlueContext(int screenIndex);
+
+int wakeuppipe[2];
 }
 
 using namespace rfb;
@@ -179,7 +185,7 @@ static void parseClipTypes()
 
     vlog.debug("Adding DLP binary mime type %s", m.mime);
   }
-  vlog.debug("Total %u binary mime types", dlp_mimetypes.size());
+  vlog.debug("Total %lu binary mime types", dlp_mimetypes.size());
 
   free(origstr);
 }
@@ -227,6 +233,28 @@ void vncExtensionInit(void)
           dummyX < 16 ||
           dummyY < 16)
           vncFatalError("Invalid value to %s", Server::maxVideoResolution.getName());
+
+      if (!watermarkInit())
+          vncFatalError("Invalid watermark params");
+
+      pipe(wakeuppipe);
+      const int flags = fcntl(wakeuppipe[0], F_GETFL, 0);
+      fcntl(wakeuppipe[0], F_SETFL, flags | O_NONBLOCK);
+      vncSetNotifyFd(wakeuppipe[0], 0, true, false);
+
+      const int atspifd = vncAtSpiInit(vncGetDisplay());
+      if (atspifd >= 0)
+          vncSetNotifyFd(atspifd, 0, true, false);
+      else
+          vlog.error("Failed to start AT-SPI focus tracking");
+
+      unsigned i;
+      for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+          if (unixrelays[i] == -1)
+              break;
+          vncSetNotifyFd(unixrelays[i], 0, true, false);
+          vlog.info("Listening to unix relay socket %s", unixrelaynames[i]);
+      }
 
       initialised = true;
     }
@@ -285,6 +313,23 @@ void vncExtensionInit(void)
         CharArray desktopNameStr(desktopName.getData());
         PixelFormat pf = vncGetPixelFormat(scr);
 
+        std::vector<std::string_view> parsed_codecs;
+        const char *codec_cli_arg = Server::videoCodec;
+        if (codec_cli_arg[0]) {
+            parsed_codecs = SupportedVideoEncoders::parse(codec_cli_arg);
+            std::erase_if(parsed_codecs, [](const auto &codec) {
+                const auto not_supported = !SupportedVideoEncoders::is_supported(codec);
+                if (not_supported) {
+                    std::string str{codec};
+                    vlog.info("Unknown codec %s skipped", str.c_str());
+                }
+                return not_supported;
+            });
+        }
+
+        const char *dri_node = Server::driNode;
+        const auto &probe = video_encoders::EncoderProbe::get(FFmpeg::get(), parsed_codecs, dri_node && strlen(dri_node) > 0 ? dri_node : nullptr);
+
         vncSetGlueContext(scr);
         desktop[scr] = new XserverDesktop(scr,
                                           listeners,
@@ -293,7 +338,8 @@ void vncExtensionInit(void)
                                           vncGetScreenWidth(),
                                           vncGetScreenHeight(),
                                           vncFbptr[scr],
-                                          vncFbstride[scr]);
+                                          vncFbstride[scr],
+                                          probe);
         vlog.info("created VNC server for screen %d", scr);
 
         if (scr == 0 && vncInetdSock != -1 && listeners.empty()) {

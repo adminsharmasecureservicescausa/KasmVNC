@@ -1,4 +1,4 @@
-FROM opensuse/leap:15.3
+FROM opensuse/leap:15.6
 
 ENV KASMVNC_BUILD_OS opensuse
 ENV KASMVNC_BUILD_OS_CODENAME 15
@@ -8,25 +8,35 @@ ENV XORG_VER 1.20.3
 RUN zypper install -ny \
   bdftopcf \
   bigreqsproto-devel \
-  cmake \
+  ninja \
+  nasm \
+  curl \
   ffmpeg-4-libavcodec-devel \
+  ffmpeg-4-libswscale-devel \
+  ffmpeg-4-libavformat-devel \
   fonttosfnt \
   font-util \
-  gcc \
-  gcc-c++ \
+  gcc14 \
+  gcc14-c++ \
+  sccache \
   giflib-devel \
   git \
   gzip \
   lbzip2 \
+  libbsd-devel \
   libbz2-devel \
+  libgbm-devel \
   libGLw-devel \
   libgnutls-devel \
-  libjpeg8-devel \
   libopenssl-devel \
   libpng16-devel \
+  libpnglite0 \
+  png++-devel \
   libtiff-devel \
   libXfont2-devel \
+  libxcvt-devel \
   libxkbcommon-x11-devel \
+  libxshmfence-devel \
   make \
   Mesa-dri \
   Mesa-libglapi-devel \
@@ -39,21 +49,33 @@ RUN zypper install -ny \
   xorg-x11-devel \
   xorg-x11-server-sdk \
   xorg-x11-util-devel \
-  zlib-devel
+  at-spi2-core-devel \
+  dbus-1-devel \
+  zlib-devel \
+  libva-devel
 
-# Additions for webp
-RUN cd /tmp && wget https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.0.2.tar.gz
-RUN cd /tmp && tar -xzf /tmp/libwebp-*
-RUN cd /tmp/libwebp-1.0.2 && \
-    ./configure --enable-static --disable-shared && \
-    make && make install
+RUN ARCH=$(arch) && \
+  CMAKE_URL="https://github.com/Kitware/CMake/releases/download/v3.22.0/cmake-3.22.0" && \
+  if [ "$ARCH" = "x86_64" ]; then \
+      CMAKE_URL="${CMAKE_URL}-linux-x86_64.sh"; \
+  elif [ "$ARCH" = "aarch64" ]; then \
+      CMAKE_URL="${CMAKE_URL}-linux-aarch64.sh"; \
+  else \
+      echo "Unsupported architecture: $ARCH" && exit 1; \
+  fi && \
+  curl -fsSL $CMAKE_URL -o cmake.sh && \
+  (echo y; echo n) | bash cmake.sh --prefix=/usr/local --skip-license && \
+  rm cmake.sh
 
-RUN useradd -u 1000 docker && \
-  groupadd -g 1000 docker && \
-  usermod -a -G docker docker
+RUN ln -s /usr/bin/gcc-14 /usr/local/bin/gcc && ln -s /usr/bin/g++-14 /usr/local/bin/g++
 
-COPY --chown=docker:docker . /src/
+ENV SCRIPTS_DIR=/tmp/scripts
 
+COPY builder/scripts $SCRIPTS_DIR
 
-USER docker
-ENTRYPOINT ["/src/builder/build.sh"]
+ARG OUTPUT_OWNER_UID
+RUN $SCRIPTS_DIR/add-docker-user "$OUTPUT_OWNER_UID"
+
+COPY --chown=$OUTPUT_OWNER_UID . /src/
+
+ENTRYPOINT ["bash", "-l", "-c", "/src/builder/build.sh"]

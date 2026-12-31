@@ -1,20 +1,27 @@
 FROM oraclelinux:8
 
-RUN dnf install -y \
+ENV STARTUPDIR=/dockerstartup
+
+ARG RUN_TEST
+RUN [ "$RUN_TEST" = 1 ] || dnf install -y \
   less \
   redhat-lsb-core \
   vim \
   xterm
-  
+RUN dnf config-manager --set-enabled ol8_codeready_builder
+RUN dnf install -y oracle-epel-release-el8
+
+COPY ./builder/scripts/ /tmp/scripts/
+
 ARG KASMVNC_PACKAGE_DIR
-COPY $KASMVNC_PACKAGE_DIR/*.rpm /tmp
-RUN dnf localinstall -y /tmp/*.rpm
+COPY $KASMVNC_PACKAGE_DIR/kasmvncserver-*.rpm /tmp/
+COPY fedora/kasmvncserver.spec /tmp/
+RUN /tmp/scripts/install_kasmvncserver_package
+
+RUN mkdir -p $STARTUPDIR
+COPY builder/startup/vnc_startup_barebones.sh $STARTUPDIR
 
 RUN useradd -m foo
-
 USER foo:kasmvnc-cert
 
-RUN mkdir ~/.vnc && echo '/usr/bin/xterm &' >> ~/.vnc/xstartup && \
-  chmod +x ~/.vnc/xstartup
-
-ENTRYPOINT bash -c "echo -e \"$VNC_PW\n$VNC_PW\n\" | kasmvncpasswd -w -u \"$VNC_USER\" && vncserver :1 -interface 0.0.0.0 && vncserver -kill :1 && vncserver :1 -depth 24 -geometry 1280x1050 -websocketPort 8443 -cert /etc/pki/tls/private/kasmvnc.pem -sslOnly -FrameRate=24 -interface 0.0.0.0 -httpd /usr/share/kasmvnc/www && tail -f $HOME/.vnc/*.log "
+ENTRYPOINT "/$STARTUPDIR/vnc_startup_barebones.sh"

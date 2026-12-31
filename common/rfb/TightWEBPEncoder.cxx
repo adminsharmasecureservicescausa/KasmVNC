@@ -90,7 +90,7 @@ TightWEBPEncoder::~TightWEBPEncoder()
 {
 }
 
-bool TightWEBPEncoder::isSupported()
+bool TightWEBPEncoder::isSupported() const
 {
   if (!conn->cp.supportsEncoding(encodingTight))
     return false;
@@ -188,7 +188,7 @@ void TightWEBPEncoder::writeOnly(const std::vector<uint8_t> &out) const
 {
   rdr::OutStream* os;
 
-  os = conn->getOutStream(conn->cp.supportsUdp);
+  os = conn->getRectOutStream();
 
   os->writeU8(tightWebp << 4);
 
@@ -248,7 +248,7 @@ void TightWEBPEncoder::writeRect(const PixelBuffer* pb, const Palette& palette)
     vlog.error("WEBP error %u", pic.error_code);
   }
 
-  os = conn->getOutStream(conn->cp.supportsUdp);
+  os = conn->getRectOutStream();
 
   os->writeU8(tightWebp << 4);
 
@@ -259,13 +259,14 @@ void TightWEBPEncoder::writeRect(const PixelBuffer* pb, const Palette& palette)
   WebPMemoryWriterClear(&wrt);
 }
 
-// How many milliseconds would it take to encode a 256x256 block at quality 8
+// How many milliseconds would it take to encode a 256x256 block at quality 5
 rdr::U32 TightWEBPEncoder::benchmark() const
 {
   rdr::U8* buffer;
   struct timeval start;
   int stride, i;
-  const uint8_t quality = 8, method = 2;
+  // the minimum WebP quality settings used in KasmVNC
+  const uint8_t quality = 5, method = 0; 
   WebPConfig cfg;
   WebPPicture pic;
   WebPMemoryWriter wrt;

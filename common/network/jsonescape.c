@@ -24,30 +24,41 @@
 #include "cJSON.h"
 
 void JSON_escape(const char *in, char *out) {
+	if (!in)
+		return;
+
 	for (; *in; in++) {
-		if (in[0] == '\b') {
-			*out++ = '\\';
-			*out++ = 'b';
-		} else if (in[0] == '\f') {
-			*out++ = '\\';
-			*out++ = 'f';
-		} else if (in[0] == '\n') {
-			*out++ = '\\';
-			*out++ = 'n';
-		} else if (in[0] == '\r') {
-			*out++ = '\\';
-			*out++ = 'r';
-		} else if (in[0] == '\t') {
-			*out++ = '\\';
-			*out++ = 't';
-		} else if (in[0] == '"') {
-			*out++ = '\\';
-			*out++ = '"';
-		} else if (in[0] == '\\') {
-			*out++ = '\\';
-			*out++ = '\\';
-		} else {
-			*out++ = *in;
+		switch (*in) {
+			case '\b':
+				*out++ = '\\';
+				*out++ = 'b';
+				break;
+			case '\f':
+				*out++ = '\\';
+				*out++ = 'f';
+				break;
+			case '\n':
+				*out++ = '\\';
+				*out++ = 'n';
+				break;
+			case '\r':
+				*out++ = '\\';
+				*out++ = 'r';
+				break;
+			case '\t':
+				*out++ = '\\';
+				*out++ = 't';
+				break;
+			case '"':
+				*out++ = '\\';
+				*out++ = '"';
+				break;
+			case '\\':
+				*out++ = '\\';
+				*out++ = '\\';
+				break;
+			default:
+				*out++ = *in;
 		}
 	}
 
@@ -91,8 +102,10 @@ struct kasmpasswd_t *parseJsonUsers(const char *data) {
 	if (!json)
 		return NULL;
 
-	if (!(json->type & cJSON_Array))
+	if (!(json->type & cJSON_Array)) {
+		cJSON_Delete(json);
 		return NULL;
+	}
 
 	struct kasmpasswd_t *set = calloc(sizeof(struct kasmpasswd_t), 1);
 	set->num = cJSON_GetArraySize(json);
@@ -104,14 +117,13 @@ struct kasmpasswd_t *parseJsonUsers(const char *data) {
 		if (!(cur->type & cJSON_Object))
 			goto fail;
 
-		cJSON *e;
 		struct kasmpasswd_entry_t * const entry = &set->entries[s];
 
 		entry->user[0] = '\0';
 		entry->password[0] = '\0';
 		entry->write = entry->owner = 0;
 
-		for (e = cur->child; e; e = e->next) {
+		for (const cJSON *e = cur->child; e; e = e->next) {
 			#define field(x) if (!strcmp(x, e->string))
 
 			field("user") {

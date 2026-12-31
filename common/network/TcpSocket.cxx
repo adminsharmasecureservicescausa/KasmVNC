@@ -49,9 +49,8 @@
 
 #include <network/GetAPI.h>
 #include <network/TcpSocket.h>
-#include <network/Udp.h>
-#include <rfb/LogWriter.h>
 #include <rfb/Configuration.h>
+#include <rfb/LogWriter.h>
 #include <rfb/ServerCore.h>
 
 #ifdef WIN32
@@ -439,11 +438,10 @@ int TcpListener::getMyPort() {
 extern settings_t settings;
 
 static uint8_t *screenshotCb(void *messager, uint16_t w, uint16_t h, const uint8_t q,
-                             const uint8_t dedup,
-                             uint32_t *len, uint8_t *staging)
+                             const uint8_t dedup, uint32_t *len)
 {
   GetAPIMessager *msgr = (GetAPIMessager *) messager;
-  return msgr->netGetScreenshot(w, h, q, dedup, *len, staging);
+  return msgr->netGetScreenshot(w, h, q, dedup, *len);
 }
 
 static uint8_t adduserCb(void *messager, const char name[], const char pw[],
@@ -543,6 +541,29 @@ static uint8_t serverFrameStatsReadyCb(void *messager)
 {
   GetAPIMessager *msgr = (GetAPIMessager *) messager;
   return msgr->netServerFrameStatsReady();
+}
+
+static void clearClipboardCb(void *messager)
+{
+  GetAPIMessager *msgr = (GetAPIMessager *) messager;
+  msgr->netClearClipboard();
+}
+
+static void getSessionsCb(void *messager,  char **ptr)
+{
+  GetAPIMessager *msgr =  (GetAPIMessager *) messager;
+  std::string_view sessionInfoView = msgr->netGetSessions();
+  //Since this data is being returned to a c function using char array
+  //memmoery needs to be freeded by calling function
+  char *sessionInfo = (char *) calloc(sessionInfoView.size() + 1, sizeof(char));
+  memcpy(sessionInfo, sessionInfoView.data(), sessionInfoView.size());
+  sessionInfo[sessionInfoView.size()] = '\0';
+  *ptr = sessionInfo;
+}
+
+static void get_system_stats_cb(void *messager, const char **ptr, uint32_t *len) {
+    GetAPIMessager *msgr = (GetAPIMessager *) messager;
+    msgr->netGetSystemStats(ptr, len);
 }
 
 #if OPENSSL_VERSION_NUMBER < 0x1010000f
@@ -693,14 +714,14 @@ WebsocketListener::WebsocketListener(const struct sockaddr *listenaddr,
   settings.getClientFrameStatsNumCb = getClientFrameStatsNumCb;
   settings.serverFrameStatsReadyCb = serverFrameStatsReadyCb;
 
+  settings.clearClipboardCb = clearClipboardCb;
+  settings.getSessionsCb = getSessionsCb;
+  settings.get_system_stats_cb = get_system_stats_cb;
+
   openssl_threads();
 
   pthread_t tid;
   pthread_create(&tid, NULL, start_server, NULL);
-
-  uint16_t *nport = (uint16_t *) calloc(1, sizeof(uint16_t));
-  *nport = ntohs(sa.u.sin.sin_port);
-  pthread_create(&tid, NULL, udpserver, nport);
 }
 
 Socket* WebsocketListener::createSocket(int fd) {
@@ -1209,8 +1230,10 @@ char* TcpFilter::patternToStr(const TcpFilter::Pattern& p) {
                 buffer + 1, sizeof (buffer) - 2, NULL, 0, NI_NUMERICHOST);
     strcat(buffer, "]");
     addr.buf = rfb::strDup(buffer);
-  } else if (p.address.u.sa.sa_family == AF_UNSPEC)
-    addr.buf = rfb::strDup("");
+  } else {
+      // AF_UNSPEC or any family we can't print
+      addr.buf = rfb::strDup("");
+  }
 
   char action;
   switch (p.action) {

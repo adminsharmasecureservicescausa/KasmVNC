@@ -20,20 +20,19 @@
 #define __NETWORK_GET_API_H__
 
 #include <kasmpasswd.h>
-#include <pthread.h>
-#include <network/GetAPIEnums.h>
 #include <rfb/PixelBuffer.h>
-#include <rfb/PixelFormat.h>
 #include <stdint.h>
 #include <map>
 #include <string>
 #include <vector>
+#include <mutex>
+#include <os/SystemStats.h>
 
 namespace network {
 
   class GetAPIMessager {
   public:
-    GetAPIMessager(const char *passwdfile_);
+    explicit GetAPIMessager(const char *passwdfile_);
 
     // from main thread
     void mainUpdateScreen(rfb::PixelBuffer *pb);
@@ -43,16 +42,16 @@ namespace network {
                                     uint32_t jpeg, uint32_t webp, uint32_t analysis,
                                     uint32_t jpegarea, uint32_t webparea,
                                     uint16_t njpeg, uint16_t nwebp,
-                                    uint16_t enc, uint16_t scale, uint16_t shot,
+                                    uint16_t enc, uint16_t scale,
                                     uint16_t w, uint16_t h);
     void mainUpdateClientFrameStats(const char userid[], uint32_t render, uint32_t all,
                                     uint32_t ping);
     void mainUpdateUserInfo(const uint8_t ownerConn, const uint8_t numUsers);
 
+    void mainUpdateSessionsInfo(std::string newSessionsInfo);
+
     // from network threads
-    uint8_t *netGetScreenshot(uint16_t w, uint16_t h,
-                              const uint8_t q, const bool dedup,
-                              uint32_t &len, uint8_t *staging);
+    uint8_t *netGetScreenshot(uint16_t w, uint16_t h, const uint8_t q, const bool dedup, uint32_t &len);
     uint8_t netAddUser(const char name[], const char pw[],
                        const bool read, const bool write, const bool owner);
     uint8_t netRemoveUser(const char name[]);
@@ -61,19 +60,24 @@ namespace network {
                           const bool read, const bool write, const bool owner);
     uint8_t netAddOrUpdateUser(const struct kasmpasswd_entry_t *entry);
     void netGetUsers(const char **ptr);
+
+    const std::string_view netGetSessions();
     void netGetBottleneckStats(char *buf, uint32_t len);
     void netGetFrameStats(char *buf, uint32_t len);
     void netResetFrameStatsCall();
     uint8_t netServerFrameStatsReady();
-    void netUdpUpgrade(void *client, uint32_t ip);
+    void netClearClipboard();
+    void netUpdateSystemStats();
+    void netGetSystemStats(const char **ptr, uint32_t *len);
 
-    enum USER_ACTION {
-      NONE,
-      WANT_FRAME_STATS_SERVERONLY,
-      WANT_FRAME_STATS_ALL,
-      WANT_FRAME_STATS_OWNER,
-      WANT_FRAME_STATS_SPECIFIC,
-      UDP_UPGRADE
+    enum USER_ACTION
+    {
+        NONE,
+        WANT_FRAME_STATS_SERVERONLY,
+        WANT_FRAME_STATS_ALL,
+        WANT_FRAME_STATS_OWNER,
+        WANT_FRAME_STATS_SPECIFIC,
+        CLEAR_CLIPBOARD,
     };
 
     uint8_t netRequestFrameStats(USER_ACTION what, const char *client);
@@ -84,11 +88,7 @@ namespace network {
     struct action_data {
       enum USER_ACTION action;
       union {
-        kasmpasswd_entry_t data;
-        struct {
-          void *client;
-          uint32_t ip;
-        } udp;
+          kasmpasswd_entry_t data;
       };
     };
 
@@ -133,6 +133,7 @@ namespace network {
 
       uint8_t inprogress;
     };
+
     std::map<std::string, clientFrameStats_t> clientFrameStats;
     serverFrameStats_t serverFrameStats;
     pthread_mutex_t frameStatMutex;
@@ -140,6 +141,12 @@ namespace network {
     uint8_t ownerConnected;
     uint8_t activeUsers;
     pthread_mutex_t userInfoMutex;
+    std::mutex sessionInfoMutex;
+    std::string sessionsInfo;
+
+    SystemStats system_stats;
+    std::mutex system_stats_mutex;
+    std::string systems_stats_json;
   };
 
 }
